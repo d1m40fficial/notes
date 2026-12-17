@@ -8,7 +8,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{
     Blob, BlobPropertyBag, CanvasRenderingContext2d, ClipboardEvent, DataTransfer, Document,
     DragEvent, Element, Event, File, FileReader, HtmlAnchorElement, HtmlCanvasElement, HtmlElement,
-    HtmlImageElement, HtmlInputElement, HtmlTextAreaElement, KeyboardEvent, Window,
+    HtmlImageElement, HtmlInputElement, HtmlTextAreaElement, KeyboardEvent, MouseEvent, Window,
 };
 
 use crate::icons::icon;
@@ -136,10 +136,12 @@ fn skeleton() -> String {
           <label class="sr-only" for="editor-0">Заметка 1</label>
           <textarea class="editor" id="editor-0" data-editor="0" spellcheck="true" autocomplete="off" placeholder="Начните печатать. Всё сохраняется в этом браузере."></textarea>
           <article class="preview" id="preview-0" data-preview="0" aria-hidden="true"></article>
+          <div class="cursor-mirror" id="mirror-0" aria-hidden="true"></div>
+          <div class="cursor-layer" id="layer-0" aria-hidden="true"></div>
         </div>
         <footer class="pane__foot">
           <span id="counts-0">0 слов · 0 символов · 0 мин</span>
-          <span class="pane__hint">autosave · ctrl+s export</span>
+          <span class="pane__hint" id="hint-0">autosave · ctrl+s export · Alt+клик — курсор</span>
         </footer>
       </section>
 
@@ -148,10 +150,12 @@ fn skeleton() -> String {
           <label class="sr-only" for="editor-1">Заметка 2</label>
           <textarea class="editor" id="editor-1" data-editor="1" spellcheck="true" autocomplete="off" placeholder="Вторая заметка. Она сохраняется отдельно."></textarea>
           <article class="preview" id="preview-1" data-preview="1" aria-hidden="true"></article>
+          <div class="cursor-mirror" id="mirror-1" aria-hidden="true"></div>
+          <div class="cursor-layer" id="layer-1" aria-hidden="true"></div>
         </div>
         <footer class="pane__foot">
           <span id="counts-1">0 слов · 0 символов · 0 мин</span>
-          <span class="pane__hint">вторая половина</span>
+          <span class="pane__hint" id="hint-1">вторая половина · Alt+клик — курсор</span>
         </footer>
       </section>
     </div>
@@ -204,6 +208,14 @@ struct App {
     self_ref: RefCell<Weak<App>>,
     closures: RefCell<Vec<Closure<dyn FnMut(Event)>>>,
     drag_id: RefCell<Option<String>>,
+    mirrors: Vec<Element>,
+    cursor_layers: Vec<Element>,
+    pane_hints: Vec<Element>,
+    /// Extra caret positions (byte offsets) per pane, created with Alt+Click.
+    extra_cursors: RefCell<[Vec<usize>; 2]>,
+    /// Last known editor values, used to derive what was typed at the primary caret.
+    prev_values: RefCell<[String; 2]>,
+    last_delete_forward: Cell<bool>,
 }
 
 impl App {
@@ -238,6 +250,9 @@ impl App {
         ];
         let previews = vec![query_el(&root, "#preview-0"), query_el(&root, "#preview-1")];
         let pane_counts = vec![query_el(&root, "#counts-0"), query_el(&root, "#counts-1")];
+        let mirrors = vec![query_el(&root, "#mirror-0"), query_el(&root, "#mirror-1")];
+        let cursor_layers = vec![query_el(&root, "#layer-0"), query_el(&root, "#layer-1")];
+        let pane_hints = vec![query_el(&root, "#hint-0"), query_el(&root, "#hint-1")];
 
         let app = Rc::new(Self {
             window,
@@ -274,6 +289,12 @@ impl App {
             self_ref: RefCell::new(Weak::new()),
             closures: RefCell::new(Vec::new()),
             drag_id: RefCell::new(None),
+            mirrors,
+            cursor_layers,
+            pane_hints,
+            extra_cursors: RefCell::new([Vec::new(), Vec::new()]),
+            prev_values: RefCell::new([String::new(), String::new()]),
+            last_delete_forward: Cell::new(false),
         });
         *app.self_ref.borrow_mut() = Rc::downgrade(&app);
         app
@@ -422,6 +443,37 @@ impl App {
         self.import_input
             .add_event_listener_with_callback("click", input_click.as_ref().unchecked_ref())?;
         self.closures.borrow_mut().push(input_click);
+
+        // Extra carets: Alt+Click on an editor adds or removes one, scrolling
+        // keeps the overlay in sync, a plain click clears them.
+        for pane in 0..2 {
+            let editor = self.editors[pane].clone();
+
+            let mouse_this = Rc::clone(&this);
+            let mousedown = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+                mouse_this.on_editor_mousedown(pane, event);
+            });
+            editor
+                .add_event_listener_with_callback("mousedown", mousedown.as_ref().unchecked_ref())?;
+            self.closures.borrow_mut().push(mousedown);
+
+            let scroll_this = Rc::clone(&this);
+            let scroll = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+                scroll_this.update_cursors(pane);
+            });
+            editor
+                .add_event_listener_with_callback("scroll", scroll.as_ref().unchecked_ref())?;
+            self.closures.borrow_mut().push(scroll);
+        }
+
+        let resize_this = Rc::clone(&this);
+        let resize = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+            resize_this.update_cursors(0);
+            resize_this.update_cursors(1);
+        });
+        self.window
+            .add_event_listener_with_callback("resize", resize.as_ref().unchecked_ref())?;
+        self.closures.borrow_mut().push(resize);
 
         let key_this = Rc::clone(&this);
         let key = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
@@ -718,7 +770,14 @@ impl App {
         else {
             return;
         };
+        let editor = self.editors.get(pane).cloned();
+        if let Some(editor) = editor.as_ref() {
+            if !self.extra_cursors.borrow()[pane].is_empty() {
+                self.apply_extra_on_input(pane, editor);
+            }
+        }
         self.handle_input(pane);
+        self.update_cursors(pane);
     }
 
     fn on_focus_in(&self, event: Event) {
@@ -781,6 +840,14 @@ impl App {
         let modifier = key_event.ctrl_key() || key_event.meta_key();
         let code = key_event.code();
         let key = key_event.key();
+
+        if target_editor.is_some() {
+            if key == "Backspace" {
+                self.last_delete_forward.set(false);
+            } else if key == "Delete" {
+                self.last_delete_forward.set(true);
+            }
+        }
 
         if let Some(input) = rename_input.as_ref() {
             if key == "Enter" {
@@ -849,6 +916,23 @@ impl App {
         }
 
         if key == "Escape" {
+            let pane = target_editor
+                .as_ref()
+                .and_then(|editor| editor.get_attribute("data-editor"))
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or_else(|| {
+                    let state = self.state.borrow();
+                    if state.session.split {
+                        state.session.active_pane.min(1)
+                    } else {
+                        0
+                    }
+                });
+            if !self.extra_cursors.borrow()[pane].is_empty() {
+                key_event.prevent_default();
+                self.clear_extra_cursors(pane);
+                return;
+            }
             if self.is_narrow() {
                 let open = { self.state.borrow().session.sidebar };
                 if open {
@@ -868,6 +952,10 @@ impl App {
                     .get_attribute("data-editor")
                     .and_then(|value| value.parse::<usize>().ok())
                     .unwrap_or(0);
+                if self.multi_enter(editor, pane) {
+                    key_event.prevent_default();
+                    return;
+                }
                 if self.continue_list(editor, pane) {
                     key_event.prevent_default();
                     return;
@@ -881,6 +969,9 @@ impl App {
                     .get_attribute("data-editor")
                     .and_then(|value| value.parse::<usize>().ok())
                     .unwrap_or(0);
+                if !self.extra_cursors.borrow()[pane].is_empty() {
+                    self.clear_extra_cursors(pane);
+                }
                 if key_event.shift_key() {
                     if self.outdent_list_item(editor, pane) {
                         key_event.prevent_default();
@@ -893,6 +984,507 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Alt+Click adds an extra caret; a plain click clears every extra caret.
+    fn on_editor_mousedown(&self, pane: usize, event: Event) {
+        let Some(mouse) = event.clone().dyn_into::<MouseEvent>().ok() else {
+            return;
+        };
+        if mouse.alt_key() {
+            mouse.prevent_default();
+            let Some(offset) = self.offset_from_point(
+                pane,
+                f64::from(mouse.client_x()),
+                f64::from(mouse.client_y()),
+            ) else {
+                return;
+            };
+            let Some(editor) = self.editors.get(pane) else {
+                return;
+            };
+            let value = editor.value();
+            let primary_utf16 = editor.selection_start().ok().flatten().unwrap_or(0) as usize;
+            let primary = util::utf16_to_byte_index(&value, primary_utf16);
+            {
+                let mut all = self.extra_cursors.borrow_mut();
+                let list = &mut all[pane];
+                if offset == primary {
+                    list.retain(|c| *c != offset);
+                } else if let Some(index) = list.iter().position(|c| *c == offset) {
+                    list.remove(index);
+                } else {
+                    list.push(offset);
+                    list.sort_unstable();
+                }
+            }
+            let _ = editor.focus();
+            self.update_cursors(pane);
+        } else {
+            self.clear_extra_cursors(pane);
+        }
+    }
+
+    fn clear_extra_cursors(&self, pane: usize) {
+        if pane >= 2 {
+            return;
+        }
+        let had = !self.extra_cursors.borrow()[pane].is_empty();
+        if had {
+            self.extra_cursors.borrow_mut()[pane].clear();
+        }
+        if had {
+            self.update_cursors(pane);
+        }
+    }
+
+    fn update_hint(&self, pane: usize) {
+        let Some(hint) = self.pane_hints.get(pane) else {
+            return;
+        };
+        let extras = self.extra_cursors.borrow()[pane].len();
+        if extras > 0 {
+            let total = extras + 1;
+            hint.set_text_content(Some(&format!(
+                "{} {} · Esc убрать",
+                total,
+                plural(total, "курсор", "курсора", "курсоров")
+            )));
+        } else {
+            hint.set_text_content(Some(if pane == 0 {
+                "autosave · ctrl+s export · Alt+клик — курсор"
+            } else {
+                "вторая половина · Alt+клик — курсор"
+            }));
+        }
+    }
+
+    /// Hidden copy of the textarea used to measure caret positions.
+    fn prepare_mirror(&self, pane: usize) -> Option<(Element, Element)> {
+        let editor = self.editors.get(pane)?;
+        let mirror = self.mirrors.get(pane)?;
+        let layer = self.cursor_layers.get(pane)?;
+        let computed = self.window.get_computed_style(editor).ok().flatten()?;
+        let mut css = String::new();
+        for prop in [
+            "font-family",
+            "font-size",
+            "font-weight",
+            "font-style",
+            "letter-spacing",
+            "line-height",
+            "padding-top",
+            "padding-right",
+            "padding-bottom",
+            "padding-left",
+            "tab-size",
+            "white-space",
+            "overflow-wrap",
+            "word-break",
+            "box-sizing",
+        ] {
+            if let Ok(value) = computed.get_property_value(prop) {
+                css.push_str(&format!("{prop}:{value};"));
+            }
+        }
+        css.push_str(&format!(
+            "position:absolute;left:{}px;top:{}px;width:{}px;height:auto;margin:0;border:0;\
+             visibility:hidden;pointer-events:none;overflow:hidden;z-index:0;",
+            editor.offset_left(),
+            editor.offset_top(),
+            editor.client_width()
+        ));
+        let _ = mirror.set_attribute("style", &css);
+        Some((mirror.clone(), layer.clone()))
+    }
+
+    fn mirror_line_height(&self, mirror: &Element) -> f64 {
+        self.window
+            .get_computed_style(mirror)
+            .ok()
+            .flatten()
+            .and_then(|style| style.get_property_value("line-height").ok())
+            .and_then(|value| value.trim().trim_end_matches("px").parse::<f64>().ok())
+            .filter(|value| *value > 0.0)
+            .unwrap_or(22.0)
+    }
+
+    /// Measure where a caret sits after `prefix` inside the mirror.
+    fn caret_probe(&self, mirror: &Element, prefix: &str, line_height: f64) -> Option<(f64, f64, f64)> {
+        mirror.set_text_content(Some(prefix));
+        let marker = self.document.create_element("span").ok()?;
+        let _ = marker.set_attribute(
+            "style",
+            &format!("display:inline-block;width:0;height:{line_height}px;vertical-align:top;"),
+        );
+        marker.set_text_content(Some("\u{200b}"));
+        let _ = mirror.append_child(&marker);
+        let rect = marker.get_bounding_client_rect();
+        Some((rect.left(), rect.top(), line_height))
+    }
+
+    fn update_cursors(&self, pane: usize) {
+        let extras = self.extra_cursors.borrow()[pane].clone();
+        if extras.is_empty() {
+            if let Some(layer) = self.cursor_layers.get(pane) {
+                layer.set_inner_html("");
+            }
+            self.update_hint(pane);
+            return;
+        }
+        let Some((mirror, layer)) = self.prepare_mirror(pane) else {
+            return;
+        };
+        layer.set_inner_html("");
+        let Some(editor) = self.editors.get(pane) else {
+            return;
+        };
+        let value = editor.value();
+        let editor_rect = editor.get_bounding_client_rect();
+        let layer_rect = layer.get_bounding_client_rect();
+        let line_height = self.mirror_line_height(&mirror);
+        let scroll_left = f64::from(editor.scroll_left());
+        let scroll_top = f64::from(editor.scroll_top());
+        let visible_top = editor_rect.top() - layer_rect.top();
+        let visible_bottom = visible_top + f64::from(editor.client_height());
+        for &offset in &extras {
+            if offset > value.len() || !value.is_char_boundary(offset) {
+                continue;
+            }
+            let Some((left, top, _height)) =
+                self.caret_probe(&mirror, &value[..offset], line_height)
+            else {
+                continue;
+            };
+            let x = left - layer_rect.left() - scroll_left;
+            let y = top - layer_rect.top() - scroll_top;
+            if y + line_height < visible_top || y > visible_bottom {
+                continue;
+            }
+            let Ok(caret) = self.document.create_element("span") else {
+                continue;
+            };
+            caret.set_class_name("extra-caret");
+            let _ = caret.set_attribute(
+                "style",
+                &format!("left:{x}px;top:{y}px;height:{line_height}px;"),
+            );
+            let _ = layer.append_child(&caret);
+        }
+        let _ = mirror.set_text_content(Some(""));
+        self.update_hint(pane);
+    }
+
+    /// Translate a click inside the editor into a byte offset in its text.
+    fn offset_from_point(&self, pane: usize, client_x: f64, client_y: f64) -> Option<usize> {
+        let (mirror, _) = self.prepare_mirror(pane)?;
+        let editor = self.editors.get(pane)?;
+        let value = editor.value();
+        let editor_rect = editor.get_bounding_client_rect();
+        let px = client_x - editor_rect.left() + f64::from(editor.scroll_left());
+        let py = client_y - editor_rect.top() + f64::from(editor.scroll_top());
+
+        let line_height = self.mirror_line_height(&mirror);
+        let (_, first_top, _) = self.caret_probe(&mirror, "", line_height)?;
+        let zero_top = first_top - editor_rect.top();
+        let line_index = ((py - zero_top) / line_height).floor().max(0.0);
+        let line_top = zero_top + line_index * line_height;
+
+        let mut bounds: Vec<usize> = value.char_indices().map(|(index, _)| index).collect();
+        bounds.push(value.len());
+
+        let mut lo: isize = 0;
+        let mut hi: isize = bounds.len() as isize - 1;
+        let mut best = 0usize;
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let byte = bounds[mid as usize];
+            let (left, top, _) = self.caret_probe(&mirror, &value[..byte], line_height)?;
+            let x = left - editor_rect.left();
+            let y = top - editor_rect.top();
+            let before = if y < line_top - line_height * 0.5 {
+                true
+            } else if y > line_top + line_height * 0.5 {
+                false
+            } else {
+                x <= px + 0.5
+            };
+            if before {
+                best = byte;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let _ = mirror.set_text_content(Some(""));
+        Some(best)
+    }
+
+    /// Replay the edit made at the primary caret at every extra caret.
+    fn apply_extra_on_input(&self, pane: usize, editor: &HtmlTextAreaElement) {
+        let old = self.prev_values.borrow()[pane].clone();
+        let new = editor.value();
+        if old == new {
+            return;
+        }
+        let extras = self.extra_cursors.borrow()[pane].clone();
+        if extras.is_empty() {
+            return;
+        }
+
+        let max_p = old.len().min(new.len());
+        let mut p = 0;
+        {
+            let ob = old.as_bytes();
+            let nb = new.as_bytes();
+            while p < max_p && ob[p] == nb[p] {
+                p += 1;
+            }
+        }
+        while p > 0 && !(old.is_char_boundary(p) && new.is_char_boundary(p)) {
+            p -= 1;
+        }
+        let mut s = 0;
+        {
+            let ob = old.as_bytes();
+            let nb = new.as_bytes();
+            let limit = max_p - p;
+            while s < limit && ob[old.len() - 1 - s] == nb[new.len() - 1 - s] {
+                s += 1;
+            }
+        }
+        while s > 0
+            && !(old.is_char_boundary(old.len() - s) && new.is_char_boundary(new.len() - s))
+        {
+            s -= 1;
+        }
+
+        let removed = &old[p..old.len() - s];
+        let inserted = &new[p..new.len() - s];
+        if removed.is_empty() && inserted.is_empty() {
+            return;
+        }
+        let removed_len = removed.len();
+        let inserted_len = inserted.len();
+        let delta = inserted_len as isize - removed_len as isize;
+        let removed_chars = removed.chars().count();
+        let forward = self.last_delete_forward.get();
+
+        let mut edits: Vec<TextEdit> = Vec::new();
+        let mut anchors: Vec<usize> = Vec::with_capacity(extras.len());
+        let mut own_insert: Vec<Option<usize>> = Vec::with_capacity(extras.len());
+
+        for &c in &extras {
+            if c < p {
+                // The caret sits before the primary edit: replay the edit there
+                // without any shift from the primary change.
+                if !inserted.is_empty() && removed.is_empty() {
+                    edits.push(TextEdit::Insert {
+                        pos: c,
+                        len: inserted_len,
+                    });
+                    anchors.push(c + inserted_len);
+                    own_insert.push(Some(edits.len() - 1));
+                } else if inserted.is_empty() && !removed.is_empty() {
+                    if forward {
+                        let end = advance_chars(&new, c, removed_chars);
+                        edits.push(TextEdit::Delete { start: c, end });
+                        anchors.push(c);
+                    } else {
+                        let start = retreat_chars(&new, c, removed_chars);
+                        edits.push(TextEdit::Delete { start, end: c });
+                        anchors.push(start);
+                    }
+                    own_insert.push(None);
+                } else if !inserted.is_empty() {
+                    edits.push(TextEdit::Insert {
+                        pos: c,
+                        len: inserted_len,
+                    });
+                    anchors.push(c + inserted_len);
+                    own_insert.push(Some(edits.len() - 1));
+                } else {
+                    anchors.push(c);
+                    own_insert.push(None);
+                }
+            } else if c == p {
+                anchors.push(p + inserted_len);
+                own_insert.push(None);
+            } else if c < p + removed_len {
+                anchors.push(p + inserted_len);
+                own_insert.push(None);
+            } else {
+                let cn = (c as isize + delta) as usize;
+                if !inserted.is_empty() && removed.is_empty() {
+                    edits.push(TextEdit::Insert {
+                        pos: cn,
+                        len: inserted_len,
+                    });
+                    anchors.push(cn + inserted_len);
+                    own_insert.push(Some(edits.len() - 1));
+                } else if inserted.is_empty() && !removed.is_empty() {
+                    if forward {
+                        let end = advance_chars(&new, cn, removed_chars);
+                        edits.push(TextEdit::Delete {
+                            start: cn,
+                            end,
+                        });
+                        anchors.push(cn);
+                    } else {
+                        let start = retreat_chars(&new, cn, removed_chars);
+                        edits.push(TextEdit::Delete {
+                            start,
+                            end: cn,
+                        });
+                        anchors.push(start);
+                    }
+                    own_insert.push(None);
+                } else if !inserted.is_empty() {
+                    edits.push(TextEdit::Insert {
+                        pos: cn,
+                        len: inserted_len,
+                    });
+                    anchors.push(cn + inserted_len);
+                    own_insert.push(Some(edits.len() - 1));
+                } else {
+                    anchors.push(cn);
+                    own_insert.push(None);
+                }
+            }
+        }
+
+        let mut final_cursors = Vec::with_capacity(extras.len());
+        for (index, &anchor) in anchors.iter().enumerate() {
+            let mut cursor = anchor as isize;
+            for (edit_index, edit) in edits.iter().enumerate() {
+                match edit {
+                    TextEdit::Insert { pos, len, .. } => {
+                        if own_insert[index] != Some(edit_index) && *pos < anchor {
+                            cursor += *len as isize;
+                        }
+                    }
+                    TextEdit::Delete { start, end, .. } => {
+                        if *end <= anchor && *start < *end {
+                            cursor -= (*end - *start) as isize;
+                        }
+                    }
+                }
+            }
+            final_cursors.push(cursor.max(0) as usize);
+        }
+
+        let primary_utf16 = editor.selection_start().ok().flatten().unwrap_or(0) as usize;
+        let primary_byte = util::utf16_to_byte_index(&new, primary_utf16);
+        let mut primary_shift: isize = 0;
+        for edit in &edits {
+            match edit {
+                TextEdit::Insert { pos, len, .. } => {
+                    if *pos < primary_byte {
+                        primary_shift += *len as isize;
+                    }
+                }
+                TextEdit::Delete { start, end, .. } => {
+                    if *end <= primary_byte && *start < *end {
+                        primary_shift -= (*end - *start) as isize;
+                    }
+                }
+            }
+        }
+        let final_primary = (primary_byte as isize + primary_shift).max(0) as usize;
+
+        if !edits.is_empty() {
+            let mut text = new.clone();
+            let mut sorted: Vec<&TextEdit> = edits.iter().collect();
+            sorted.sort_by(|a, b| b.start().cmp(&a.start()));
+            for edit in sorted {
+                match edit {
+                    TextEdit::Insert { pos, .. } => text.insert_str(*pos, inserted),
+                    TextEdit::Delete { start, end, .. } => text.replace_range(*start..*end, ""),
+                }
+            }
+            if text != new {
+                editor.set_value(&text);
+                let caret = util::byte_to_utf16_index(&text, final_primary.min(text.len()));
+                let _ = editor.set_selection_range(caret as u32, caret as u32);
+            }
+            final_cursors.retain(|c| *c <= text.len());
+            final_cursors.sort_unstable();
+            final_cursors.dedup();
+            self.extra_cursors.borrow_mut()[pane] = final_cursors;
+        }
+    }
+
+    /// Enter with extra carets: continue the list at every caret at once.
+    fn multi_enter(&self, editor: &HtmlTextAreaElement, pane: usize) -> bool {
+        let extras = self.extra_cursors.borrow()[pane].clone();
+        if extras.is_empty() {
+            return false;
+        }
+        let value = editor.value();
+        let (start, end) = self.selection_bytes(editor, &value);
+        if start != end {
+            return false;
+        }
+        let mut positions: Vec<usize> = extras.clone();
+        positions.push(start);
+        positions.sort_unstable();
+        positions.dedup();
+        let mut insertions: Vec<String> = Vec::with_capacity(positions.len());
+        for &pos in &positions {
+            let (line_start, line_end) = line_bounds(&value, pos);
+            let line = &value[line_start..line_end];
+            let insertion = if let Some(parsed) = edit::parse_list_line(line) {
+                let content = &line[parsed.content_start..];
+                let (task, text) = edit::split_task(content);
+                if text.trim().is_empty() {
+                    if pos == start {
+                        // Enter on an empty item finishes the list for the primary caret.
+                        self.clear_extra_cursors(pane);
+                        return false;
+                    }
+                    "\n".to_string()
+                } else {
+                    let marker = edit::next_marker(parsed.kind);
+                    let task_marker = if task {
+                        edit::next_task_marker(content)
+                    } else {
+                        ""
+                    };
+                    format!("\n{}{}{}", &line[..parsed.indent], marker, task_marker)
+                }
+            } else {
+                "\n".to_string()
+            };
+            insertions.push(insertion);
+        }
+
+        let mut next = value.clone();
+        for (pos, insertion) in positions.iter().zip(insertions.iter()).rev() {
+            next.insert_str(*pos, insertion);
+        }
+        let mut cumulative = Vec::with_capacity(positions.len());
+        let mut total = 0usize;
+        for insertion in &insertions {
+            total += insertion.len();
+            cumulative.push(total);
+        }
+        let final_caret = |target: usize| -> usize {
+            let index = positions
+                .iter()
+                .position(|pos| *pos == target)
+                .unwrap_or(0);
+            positions[index] + cumulative[index]
+        };
+        let primary_byte = final_caret(start);
+        let caret = util::byte_to_utf16_index(&next, primary_byte);
+        editor.set_value(&next);
+        let _ = editor.set_selection_range(caret as u32, caret as u32);
+        {
+            let mut all = self.extra_cursors.borrow_mut();
+            all[pane] = extras.iter().map(|pos| final_caret(*pos)).collect();
+        }
+        self.handle_input(pane);
+        true
     }
 
     fn insert_two_spaces(&self, editor: &HtmlTextAreaElement, pane: usize) {
@@ -945,7 +1537,7 @@ impl App {
         } else {
             let indent = &line[..parsed.indent];
             let marker = edit::next_marker(parsed.kind);
-            let task_marker = if task { "[ ] " } else { "" };
+            let task_marker = if task { edit::next_task_marker(content) } else { "" };
             let inserted = format!("\n{indent}{marker}{task_marker}");
             let mut next = String::with_capacity(value.len() + inserted.len());
             next.push_str(&value[..start]);
@@ -1027,6 +1619,7 @@ impl App {
         value: &str,
         caret_byte: usize,
     ) {
+        self.clear_extra_cursors(pane);
         editor.set_value(value);
         let caret = util::byte_to_utf16_index(value, caret_byte);
         let _ = editor.set_selection_range(caret as u32, caret as u32);
@@ -1039,6 +1632,10 @@ impl App {
         };
         let body = editor.value();
         let now = self.now();
+        if let Some(slot) = self.prev_values.borrow_mut().get_mut(pane) {
+            *slot = body.clone();
+        }
+        self.update_cursors(pane);
 
         let info = {
             let mut state = self.state.borrow_mut();
@@ -1133,10 +1730,14 @@ impl App {
         };
 
         let (id, body, title, counts, list_meta, preview) = info;
+        self.clear_extra_cursors(pane);
         if let Some(editor) = self.editors.get(pane) {
             if editor.value() != body {
                 editor.set_value(&body);
             }
+        }
+        if let Some(slot) = self.prev_values.borrow_mut().get_mut(pane) {
+            *slot = body.clone();
         }
         if let Some(node) = self.pane_counts.get(pane) {
             node.set_text_content(Some(&counts));
@@ -1562,6 +2163,7 @@ impl App {
         let Some(editor) = self.editors.get(pane) else {
             return;
         };
+        self.clear_extra_cursors(pane);
         let value = editor.value();
         let start = editor.selection_start().ok().flatten().unwrap_or(0) as usize;
         let end = editor
@@ -2436,6 +3038,11 @@ impl App {
             } else {
                 pane == 0
             };
+            self.extra_cursors.borrow_mut()[pane].clear();
+            if let Some(slot) = self.prev_values.borrow_mut().get_mut(pane) {
+                *slot = self.editors[pane].value();
+            }
+            self.update_cursors(pane);
             set_class(&self.panes[pane], "is-active", active);
             let _ = self.panes[pane].set_attribute(
                 "aria-hidden",
@@ -2982,6 +3589,47 @@ mod image_tests {
         assert!(images.is_empty());
         assert_eq!(expand_image_tokens(body, &images), body);
     }
+}
+
+/// One edit produced at the primary caret and replayed at an extra caret.
+enum TextEdit {
+    Insert { pos: usize, len: usize },
+    Delete { start: usize, end: usize },
+}
+
+impl TextEdit {
+    fn start(&self) -> usize {
+        match self {
+            TextEdit::Insert { pos, .. } => *pos,
+            TextEdit::Delete { start, .. } => *start,
+        }
+    }
+}
+
+fn advance_chars(text: &str, mut pos: usize, count: usize) -> usize {
+    for _ in 0..count {
+        if pos >= text.len() {
+            break;
+        }
+        match text[pos..].chars().next() {
+            Some(ch) => pos += ch.len_utf8(),
+            None => break,
+        }
+    }
+    pos
+}
+
+fn retreat_chars(text: &str, mut pos: usize, count: usize) -> usize {
+    for _ in 0..count {
+        if pos == 0 {
+            break;
+        }
+        match text[..pos].chars().next_back() {
+            Some(ch) => pos -= ch.len_utf8(),
+            None => break,
+        }
+    }
+    pos
 }
 
 fn image_alt(filename: &str) -> String {

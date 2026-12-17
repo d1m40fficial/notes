@@ -22,7 +22,7 @@
         if (t === 'dark' || t === 'light') document.documentElement.dataset.theme = t;
       } catch (e) {}
     </script>
-    <link rel="stylesheet" href="/notes/styles.css" integrity="sha384-+bu1cGy8zeYe21zQjW+3LskQQ+2oA0SLZPxGIrbSJnyFUb+JBF+rTDW/MFN0xzl5"/>
+    <link rel="stylesheet" href="/notes/styles.css" integrity="sha384-dLg6oFAft73ApBuoAxEL7KdpZ+mFNNPdHNs9s+DdMElw0GCRTK7F3ky8313/ZH1q"/>
     
 <script type="module">
 import init, * as bindings from '/notes/plain.js';
@@ -36,7 +36,7 @@ window.wasmBindings = bindings;
 dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
 
 </script>
-  <link rel="modulepreload" href="/notes/plain.js" crossorigin="anonymous" integrity="sha384-JC9dFnqyuYvcKjm5uoo9SfAaVJJlUVjfhYTG+tsAr4bmvwALtWR+4aeyOvHb9hhn"><link rel="preload" href="/notes/plain_bg.wasm" crossorigin="anonymous" integrity="sha384-gQbfnhgIk7Rj5F5LWyAwAlLIBljRswrUNNR8Uz96KDVHslM4xDlggZ3ZojZEbStW" as="fetch" type="application/wasm"></head>
+  <link rel="modulepreload" href="/notes/plain.js" crossorigin="anonymous" integrity="sha384-YoKcD71PjZU0avmgQq1+E4AoWC+7/+zKsqI+rhdMp9NCquUTlFpxK0YGsP0B8eJm"><link rel="preload" href="/notes/plain_bg.wasm" crossorigin="anonymous" integrity="sha384-fJKP5v7M6i9rwuawrpYMaBN1m+bNTRlDl2SHaaMq1okUsoy+0+p2dTL1V0fcQoiE" as="fetch" type="application/wasm"></head>
   <body>
     <main id="app"><div class="boot">p<span>.</span></div></main>
   </body>

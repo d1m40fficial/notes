@@ -764,12 +764,54 @@ a {
 }
 
 .pane__paper {
+  position: relative;
   display: grid;
   flex: 1;
   grid-template-columns: minmax(0, 1fr);
   justify-items: center;
   min-height: 0;
   overflow: hidden;
+}
+
+/* ---------- extra carets ---------- */
+
+.cursor-mirror {
+  position: absolute;
+  z-index: 0;
+  margin: 0;
+  border: 0;
+  visibility: hidden;
+  overflow: hidden;
+  pointer-events: none;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.cursor-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.extra-caret {
+  position: absolute;
+  width: 1.5px;
+  background: var(--accent);
+  border-radius: 1px;
+  animation: extra-caret-blink 1.06s steps(1) infinite;
+}
+
+@keyframes extra-caret-blink {
+  0%,
+  50% {
+    opacity: 1;
+  }
+  50.01%,
+  100% {
+    opacity: 0;
+  }
 }
 
 .editor {

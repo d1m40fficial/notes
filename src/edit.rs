@@ -99,3 +99,43 @@ pub fn next_marker(kind: ListKind) -> String {
         }
     }
 }
+
+/// Whether a task item is already checked (`[x]` / `[X]`).
+pub fn task_checked(content: &str) -> bool {
+    let bytes = content.as_bytes();
+    bytes.len() >= 3
+        && bytes[0] == b'['
+        && bytes[2] == b']'
+        && matches!(bytes[1], b'x' | b'X')
+}
+
+/// Checkbox text for the item that follows the current task item: a checked
+/// item keeps producing checked items, an unchecked one produces `[ ]`.
+pub fn next_task_marker(content: &str) -> &'static str {
+    if task_checked(content) {
+        "[x] "
+    } else {
+        "[ ] "
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{next_task_marker, parse_list_line, split_task, task_checked};
+
+    #[test]
+    fn checked_tasks_continue_as_checked() {
+        let line = "- [x] сделано";
+        let parsed = parse_list_line(line).expect("list item");
+        let content = &line[parsed.content_start..];
+        let (task, text) = split_task(content);
+        assert!(task);
+        assert_eq!(text, "сделано");
+        assert!(task_checked(content));
+        assert_eq!(next_task_marker(content), "[x] ");
+
+        let open = "[ ] новое";
+        assert!(!task_checked(open));
+        assert_eq!(next_task_marker(open), "[ ] ");
+    }
+}
